@@ -1,0 +1,55 @@
+# Multi-stage Containerfile for History-RAG Backend (and optional Streamlit UI)
+# Stage 1: Builder - compiles Python dependencies into an isolated virtual environment
+FROM python:3.11-slim AS builder
+
+WORKDIR /build
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir -r requirements.txt
+
+# Stage 2: Runtime - lean image without compilers or build caches
+FROM python:3.11-slim AS runtime
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --uid 1000 --create-home --shell /bin/bash appuser
+
+COPY --from=builder /opt/venv /opt/venv
+
+# Copy application code only (stateful data/ and configs/ are mounted as volumes at runtime)
+COPY --chown=appuser:appuser app/ app/
+COPY --chown=appuser:appuser ui/ ui/
+COPY --chown=appuser:appuser scripts/ scripts/
+COPY --chown=appuser:appuser pytest.ini .
+
+# Create writable mount points for persistent SQLite, ChromaDB, and repository configs
+RUN mkdir -p /app/data/processed /app/data/raw /app/data/evaluation /app/configs \
+    && chown -R appuser:appuser /app/data /app/configs
+
+ENV PATH="/opt/venv/bin:$PATH" \
+    PYTHONPATH=/app \
+    PYTHONUNBUFFERED=1 \
+    PORT=8000 \
+    STREAMLIT_PORT=8501
+
+USER appuser
+
+EXPOSE 8000 8501
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:8000/health || exit 1
+
+# Single worker preserves SQLite write safety and in-memory SSE pub/sub
+CMD ["uvicorn", "app.api.routes:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
